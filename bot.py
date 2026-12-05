@@ -27,7 +27,11 @@ LOOK_BRAKE = _tune("LOOK_BRAKE", 0.9)  # brake early when a point ahead needs th
 MU_DEFAULT = [0.95, 0.55, 0.35]   # asphalt, gravel, grass: the lowest possible values
 ROLL = [0.01, 0.05, 0.6, 0.03]
 PROBE_EVERY = 100     # ticks between grip probes on straights
+SAFE = 3.7            # centre-to-centre lateral distance to drive beside another car (radii 1.5 + 1.5)
+TRAFFIC_STEP = _tune("TRAFFIC_STEP", 0.12)   # most our lateral offset moves per tick (m)
+FOLLOW_GAP = _tune("FOLLOW_GAP", 6.0)        # metres behind a car we cannot pass (+ 0.08 s x its speed)
 DEBUG = bool(os.environ.get("RAM_DEBUG"))
+DEBUG_CAR = os.environ.get("RAM_DEBUG_CAR")     # only this car id logs (multi-car tests)
 SMOOTH_K = _tune("SMOOTH_K", 0)
 SMOOTH_H = _tune("SMOOTH_H", 1)
 PROBE_CORNER = _tune("PROBE_CORNER", 0)
@@ -85,18 +89,21 @@ def racing_line(points, edge):
                     u = (s - i) / (j - i)
                     o = off[i] * (1 - u) + off[j % n] * u
                     off[s] = max(-half[s], min(half[s], o))
-    return [(cx[i] + off[i] * nx[i], cy[i] + off[i] * ny[i]) for i in range(n)]
+    return [(cx[i] + off[i] * nx[i], cy[i] + off[i] * ny[i]) for i in range(n)], off
 
 
 class Bot:
     def __init__(self, init):
         self.me = init["you"]
+        self.debug = DEBUG and (DEBUG_CAR is None or DEBUG_CAR == str(self.me))
         k = self.k = init["constants"]
         self.dt = k["DT"]
         pts = init["track"]["points"]
         self.n = n = len(pts)
         self.surf = [p[3] for p in pts]
-        line = self.line = racing_line(pts, EDGE)
+        line, self.lo = racing_line(pts, EDGE)    # lo: line offset from the centerline (left +)
+        self.line = line
+        self.half = [p[2] / 2 for p in pts]
         self.lx = [p[0] for p in line]
         self.ly = [p[1] for p in line]
         # segment lengths, cumulative distance, headings
@@ -131,6 +138,14 @@ class Bot:
         self.profile_tick = -10**9
         self.v2 = None
         self.compute_profile(0.0, 0.0)
+        # traffic: our lateral offset from the racing line (left +), where we want it, other cars' line index
+        self.off = None
+        self.off_target = 0.0
+        self.oidx = {}
+        self.pass_id = None
+        self.pass_side = 0
+        self.dbg_threat = None
+        self.dbg_reason = ''
 
     # ---------- model ----------
     def tyre_grip(self, d):
@@ -198,9 +213,15 @@ class Bot:
         return lo
 
     def project(self, x, y):
-        """Closest point on the line: (segment index, s, lateral offset positive left)."""
+        """Closest point on the line for our car: (segment index, s, lateral offset positive left)."""
+        i, s, e = self.project_pt(x, y, self.idx)
+        self.idx = i
+        return i, s, e
+
+    def project_pt(self, x, y, hint):
+        """Closest point on the line, searching near `hint` (a segment index) if given."""
         n = self.n
-        rng = range(n) if self.idx is None else range(self.idx - 4, self.idx + 12)
+        rng = range(n) if hint is None else range(hint - 4, hint + 12)
         best = None
         for ii in rng:
             i = ii % n
@@ -216,11 +237,100 @@ class Bot:
                 side = dx * (y - ay) - dy * (x - ax)
                 best = (d2, i, t, math.copysign(math.sqrt(d2), side))
         _, i, t, e = best
-        if self.idx is not None and best[0] > 400:   # lost (e.g. after a spin): full search
-            self.idx = None
-            return self.project(x, y)
-        self.idx = i
+        if hint is not None and best[0] > 400:   # lost (e.g. after a spin): full search
+            return self.project_pt(x, y, None)
         return i, self.S[i] + t * self.ds[i], e
+
+    # ---------- traffic ----------
+    def target_v(self, sa, off, frac=1.0):
+        """Profile speed at line distance sa, for a path `off` metres beside the line, using only
+        `frac` of the grip (less while we move sideways: that needs grip too)."""
+        v = self.prof_v(sa)
+        if abs(off) > 0.3 or frac < 1.0:
+            j = self.locate(sa % self.L)
+            kp = self.kap[j]
+            ko = abs(kp) / max(0.3, 1 - kp * off)
+            if ko > 1e-6:
+                a = frac * self.mu_i[j] * self.k["G"] / ko
+                den = 1 - a * self.k["DOWNFORCE"]
+                if den > 1e-9:
+                    vo = math.sqrt(a / den)
+                    if vo < v:
+                        v = vo
+        return v
+
+    def clamp_edges(self, c, i0, dist):
+        """Offset c moved inside the track (EDGE m from both edges, like the racing line) over the next `dist` metres."""
+        n = self.n
+        for q in range(int(dist / 5) + 2):
+            p = (i0 + q) % n
+            left = self.half[p] - self.lo[p] - EDGE
+            right = -(self.half[p] + self.lo[p]) + EDGE
+            if c > left:
+                c = left
+            if c < right:
+                c = right
+        return c
+
+    def lane_free(self, c, others, ignore=None, v=0.0):
+        """No car in the way of moving from our offset to c: one alongside us between the two, or one
+        up to 25 m ahead in that band that we would catch. Cars behind us do not block."""
+        lo_, hi_ = min(self.off, c) - SAFE + 0.2, max(self.off, c) + SAFE - 0.2
+        for gap, oe, vo, cid in others:
+            if cid == ignore or not (lo_ < oe < hi_):
+                continue
+            if -5.5 < gap <= 3.0:
+                return False
+            if 3.0 < gap < 25 and vo < v + 3.0:
+                return False
+        return True
+
+    def plan_traffic(self, others, i, s, v):
+        """Picks our lateral offset (pass a slower car if there is room) and returns (gap, speed) of
+        a car we must follow, or None."""
+        look = max(30.0, 2.5 * v + 10)
+        threat = None
+        for o in others:
+            gap, oe, vo, cid = o
+            if 0 < gap < look and abs(oe - self.off) < SAFE and (v - vo > -0.5 or gap < 10):
+                if threat is None or gap < threat[0]:
+                    threat = o
+        follow = None
+        target = self.off_target
+        self.dbg_threat = threat
+        if threat is not None:
+            gap, oe, vo, cid = threat
+            best = None
+            # pass a car that is slower than us now, or slower than we could go in the next corners
+            potential = min(self.target_v(s + d, 0.0) for d in (gap, gap + 30, gap + 60))
+            self.dbg_reason = "nopot%.1f" % potential
+            if v - vo > 0.3 or potential > vo + 1.0:
+                self.dbg_reason = "blocked"
+                for c in (oe + SAFE + 0.4, oe - SAFE - 0.4):
+                    c = self.clamp_edges(c, i, gap + 30)
+                    if abs(c - oe) < SAFE - 0.3:
+                        self.dbg_reason += "E"
+                    elif not self.lane_free(c, others, cid, v):
+                        self.dbg_reason += "L"
+                    else:
+                        cost = abs(c - self.off)
+                        if cid == self.pass_id and (c > oe) == (self.pass_side > 0):
+                            cost -= 10.0     # keep the side we already chose
+                        if best is None or cost < best:
+                            best, target = cost, c
+                            self.dbg_reason = "pass" 
+            if best is None:
+                follow = (gap, vo)
+            else:
+                self.pass_id, self.pass_side = cid, (1 if target > oe else -1)
+        elif abs(self.off_target) > 0.01 and self.lane_free(0.0, others, None, v):
+            target = 0.0       # clear: back to the racing line
+            self.pass_id = None
+        # far enough ahead that we can still move there in time (TRAFFIC_STEP per tick)
+        self.off_target = self.clamp_edges(target, i, max(20.0, 2.5 * v))
+        step = TRAFFIC_STEP
+        self.off += max(-step, min(step, self.off_target - self.off))
+        return follow
 
     # ---------- grip measurement ----------
     def measure(self, car):
@@ -263,6 +373,25 @@ class Bot:
         v = math.hypot(vx, vy)
         vlong = vx * math.cos(h) + vy * math.sin(h)
         i, s, e = self.project(x, y)
+        if self.off is None:
+            self.off = self.off_target = e     # start where we stand on the grid
+        # other cars on the track, relative to us along the line
+        others = []
+        for c in msg["cars"]:
+            cid = c["id"]
+            if cid == self.me or c["finished"] or c["dnf"]:
+                continue
+            oi, os_, oe = self.project_pt(c["x"], c["y"], self.oidx.get(cid))
+            self.oidx[cid] = oi
+            gap = (os_ - s) % self.L
+            if gap > self.L / 2:
+                gap -= self.L
+            vo = c["vx"] * math.cos(self.ph[oi]) + c["vy"] * math.sin(self.ph[oi])
+            others.append((gap, oe, vo, cid))
+        off_before = self.off
+        follow = self.plan_traffic(others, i, s, v)
+        e_rel = e - self.off
+        off_rate = (self.off - off_before) / self.dt
 
         # re-plan when the grip estimate changed, and now and then for tyre wear
         if tuple(self.mu) != self.profile_mu or t - self.profile_tick > 200:
@@ -276,7 +405,9 @@ class Bot:
         # the controller may use (almost) all of the measured grip: the speed profile keeps the
         # margin, so there is grip left over for steering corrections
         muG = CTRL_GRIP * smu * self.tyre_grip(car["distance"]) * G * max(0.5, 1 + k["DOWNFORCE"] * vlong * vlong)
-        v_next = self.prof_v(s + v * dt)
+        off2 = self.off_target
+        frac = 0.9 if abs(off2 - self.off) > 0.2 else 1.0     # still moving sideways
+        v_next = min(self.target_v(s + v * dt, self.off, frac), self.target_v(s + v * dt, off2, frac))
         a_req = (v_next - v) / dt
 
         # ---- steering: curvature feed-forward + heading/lateral feedback ----
@@ -292,7 +423,9 @@ class Bot:
             line_h = self.ph[j] + wrap(self.ph[j2] - self.ph[j]) * u
         else:
             line_h = self.hd[j]
-        target_h = line_h + math.atan2(-1.2 * e, max(v, 6.0))
+        if abs(self.off) > 0.01:     # curvature of the path offset from the line
+            kap_ff = kap_ff / max(0.3, 1 - kap_ff * self.off)
+        target_h = line_h + math.atan2(off_rate - 1.2 * e_rel, max(v, 6.0))
         yaw_des = vlong * kap_ff + wrap(target_h - h) / (2.5 * dt)
         # friction circle: never ask the tyres for more sideways grip than they have
         # (past it they slide and keep only SLIDE_FACTOR); when too fast, keep some for braking
@@ -320,15 +453,16 @@ class Bot:
         # A surface we have not measured yet is probed as soon as we are on it (corner or not,
         # turning the way we already turn); a measured one is re-checked now and then on straights.
         probe = False
-        if surf_now in (0, 1) and v > 12 and abs(e) < 3 and t > 20 and v - v_next < 3:
+        near = any(abs(o[0]) < 40 for o in others)
+        if surf_now in (0, 1) and v > 12 and abs(e_rel) < 3 and t > 20 and v - v_next < 3 and not near:
             first = (not self.mu_measured[surf_now] and t - self.last_probe > 4
                      and (PROBE_CORNER or abs(self.kap[i]) < 0.003) and abs(vlong * yaw_des) < 0.5 * muG)
-            again = t - self.last_probe > PROBE_EVERY and abs(self.kap[i]) < 0.003 and abs(e) < 2
+            again = t - self.last_probe > PROBE_EVERY and abs(self.kap[i]) < 0.003 and abs(e_rel) < 2
             if first or again:
                 if abs(yaw_des) > 0.02:
                     steer = 1.0 if (yaw_des > 0) == (vlong > 0) else -1.0
                 else:
-                    steer = 1.0 if e < 0 else -1.0
+                    steer = 1.0 if e_rel < 0 else -1.0
                 probe = True
                 self.last_probe = t
 
@@ -365,9 +499,20 @@ class Bot:
         need_ahead = 0.0
         if v > 5:
             for d in (2 * v * dt, 4 * v * dt, 8 * v * dt, 15.0, 30.0, 50.0):
-                vp = self.prof_v(s + d)
+                vp = min(self.target_v(s + d, self.off, frac), self.target_v(s + d, off2, frac))
                 if v > vp:
                     need_ahead = max(need_ahead, (v * v - vp * vp) / (2 * d) - drag)
+        # a car ahead in our lane that we cannot pass: stop closing in before we reach it,
+        # and do not drive faster than it once we are close
+        if follow is not None:
+            fgap, fv = follow
+            closing = v - fv
+            # far away and already at corner speed: it will speed up again, our own profile is enough
+            near = fgap < 25 or fv < 0.93 * self.target_v(s + fgap, self.off)
+            if closing > 0 and near:
+                need_ahead = max(need_ahead, closing * closing / (2 * max(fgap - 5.0, 0.5)) / LOOK_BRAKE)
+            v_cap = fv + 0.5 * (fgap - FOLLOW_GAP - 0.08 * fv)
+            a_req = min(a_req, (v_cap - v) / dt)
         if a_req >= 0 and need_ahead < LOOK_BRAKE * brake_cap:
             want = min(a_req + drag, avail)
             if engine + extra > 1e-6:
@@ -387,12 +532,12 @@ class Bot:
         if v < 1.0 and abs(wrap(self.hd[i] - h)) > 2.0 and t > 40:
             throttle, steer = -1.0, -steer
 
-        if DEBUG:
-            log(f"D {t} {s:.1f} {v:.2f} {v_next:.2f} {throttle:.3f} {steer:.3f} {e:.2f} {surf_now} {boost} {car['damage']:.3f}")
+        if self.debug:
+            log(f"D {t} {s:.1f} {v:.2f} {v_next:.2f} {throttle:.3f} {steer:.3f} {e:.2f} {surf_now} {boost} {car['damage']:.3f} {self.off:.2f} {follow is not None} {self.off_target:.2f} {self.dbg_threat and tuple(round(q, 1) for q in self.dbg_threat)} {self.dbg_reason}")
         steer = float(f"{steer:.6f}")      # exactly what the engine will receive
         throttle = float(f"{throttle:.6f}")
         self.prev = (car, steer)
-        if t % 2 == 0:
+        if t % 4 == 0:
             tx = self.lx[(j + 2) % self.n]
             ty = self.ly[(j + 2) % self.n]
             log(f"@ dot {tx:.1f} {ty:.1f}; say {v * 3.6:.0f}/{v_next * 3.6:.0f} mu {self.mu[0]:.3f}")
