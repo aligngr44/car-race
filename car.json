@@ -1,0 +1,6 @@
+{
+  "name": "mybot",
+  "number": 7,
+  "look": { "body": "formula", "color": "#e5483f", "accent": "#ffd54a", "pattern": "stripe" },
+  "setup": { "wing": 7, "gearing": 4.4, "boost": "overboost", "rechargeS": 10, "tyres": "medium", "body": "standard" }
+}
