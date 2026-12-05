@@ -11,17 +11,26 @@ Only stdlib. Every number about the car comes from init["constants"].
 
 import json
 import math
+import os
 import sys
 
-# ---- tuning ----
-EDGE = 2.0            # metres kept from the track edge by the racing line
-MARGIN = 0.94         # share of the estimated grip the speed profile uses
-BRAKE_EFF = 0.90      # share of the available braking the profile counts on
+# ---- tuning (RAM_<NAME> environment variables override them, for offline sweeps only) ----
+def _tune(name, value):
+    return float(os.environ.get("RAM_" + name, value))
+
+
+EDGE = _tune("EDGE", 1.0)            # metres kept from the track edge by the racing line
+MARGIN = _tune("MARGIN", 0.98)       # share of the estimated grip the speed profile uses
+BRAKE_EFF = _tune("BRAKE_EFF", 0.90)  # share of the available braking the profile counts on
+CTRL_GRIP = _tune("CTRL_GRIP", 0.99)  # share of the estimated grip the controller may ask for
+LOOK_BRAKE = _tune("LOOK_BRAKE", 0.9)  # brake early when a point ahead needs this share of our braking
 MU_DEFAULT = [0.95, 0.55, 0.35]   # asphalt, gravel, grass: the lowest possible values
 ROLL = [0.01, 0.05, 0.6, 0.03]
-PROBE_EVERY = 100
-import os
-DEBUG = bool(os.environ.get("RAM_DEBUG"))     # ticks between grip probes on straights
+PROBE_EVERY = 100     # ticks between grip probes on straights
+DEBUG = bool(os.environ.get("RAM_DEBUG"))
+SMOOTH_K = _tune("SMOOTH_K", 0)
+SMOOTH_H = _tune("SMOOTH_H", 1)
+PROBE_CORNER = _tune("PROBE_CORNER", 0)
 
 log = lambda *a: print(*a, file=sys.stderr)
 
@@ -108,6 +117,11 @@ class Bot:
             ca = math.hypot(ax - cx, ay - cy)
             cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
             self.kap.append(0.0 if ab * bc * ca < 1e-9 else 2 * cross / (ab * bc * ca))
+        # smooth versions for the controller: heading at each point (central difference) and
+        # curvature averaged over neighbours, both interpolated between points
+        self.ph = [math.atan2(self.ly[(i + 1) % n] - self.ly[i - 1], self.lx[(i + 1) % n] - self.lx[i - 1]) for i in range(n)]
+        self.ks = [(self.kap[i - 2] + 2 * self.kap[i - 1] + 3 * self.kap[i] + 2 * self.kap[(i + 1) % n] + self.kap[(i + 2) % n]) / 9
+                   for i in range(n)]
         self.mu = list(MU_DEFAULT)
         self.mu_measured = [False, False, False]
         self.idx = None
@@ -259,45 +273,74 @@ class Bot:
         surf_now = car["surface"]
         # grip here, from our estimate, with a small reserve
         smu = self.mu[0] * k["KERB_GRIP"] if surf_now == 3 else self.mu[min(surf_now, 2)]
-        muG = 0.97 * smu * self.tyre_grip(car["distance"]) * G * max(0.5, 1 + k["DOWNFORCE"] * vlong * vlong)
+        # the controller may use (almost) all of the measured grip: the speed profile keeps the
+        # margin, so there is grip left over for steering corrections
+        muG = CTRL_GRIP * smu * self.tyre_grip(car["distance"]) * G * max(0.5, 1 + k["DOWNFORCE"] * vlong * vlong)
         v_next = self.prof_v(s + v * dt)
         a_req = (v_next - v) / dt
 
         # ---- steering: curvature feed-forward + heading/lateral feedback ----
-        look = s + max(v, 5) * dt
-        j = self.locate(look % self.L)
-        kap_ff = self.kap[j]
-        line_h = self.hd[j]
+        look = (s + max(v, 5) * dt) % self.L
+        j = self.locate(look)
+        j2 = (j + 1) % self.n
+        u = (look - self.S[j]) / self.ds[j] if self.ds[j] > 0 else 0.0
+        if SMOOTH_K:
+            kap_ff = self.ks[j] * (1 - u) + self.ks[j2] * u
+        else:
+            kap_ff = self.kap[j] * (1 - u) + self.kap[j2] * u
+        if SMOOTH_H:
+            line_h = self.ph[j] + wrap(self.ph[j2] - self.ph[j]) * u
+        else:
+            line_h = self.hd[j]
         target_h = line_h + math.atan2(-1.2 * e, max(v, 6.0))
         yaw_des = vlong * kap_ff + wrap(target_h - h) / (2.5 * dt)
         # friction circle: never ask the tyres for more sideways grip than they have
         # (past it they slide and keep only SLIDE_FACTOR); when too fast, keep some for braking
         lat_share = 0.98 if v - v_next < 1.0 else 0.75
-        yaw_cap = lat_share * muG / max(abs(vlong), 1.0)
-        if abs(vlong) > 4:
-            yaw_des = max(-yaw_cap, min(yaw_cap, yaw_des))
         turn_scale = min(1.0, abs(vlong) / k["YAW_FULL_SPEED"])
+        # Exact sideways demand: after turning by dh this tick, the engine tries to remove all of
+        # the velocity across the new heading in one tick: aSide = v * sin(slip - dh) / dt.
+        # Choose dh so that this stays inside the grip (and so any slide left over is removed).
+        slip = wrap(math.atan2(vy, vx) - h) if v > 0.5 else 0.0
+        sgn = 1.0 if vlong >= 0 else -1.0
+        grip_yaw = k["YAW_GRIP"] * muG / CTRL_GRIP / max(abs(vlong), 1.0)   # the engine's own yaw limit
+        yaw_max = min(k["YAW_MAX"] * turn_scale, grip_yaw * 0.999)
+        dh = max(-yaw_max, min(yaw_max, yaw_des)) * sgn * dt
+        if vlong > 4:
+            w = math.asin(min(1.0, lat_share * muG * dt / v))
+            dh = max(slip - w, min(slip + w, dh))
+            dh = max(-yaw_max * dt, min(yaw_max * dt, dh))
+        yaw_des = dh / dt * sgn
         steer = yaw_des / (k["YAW_MAX"] * max(turn_scale, 0.05))
         if vlong < 0:
             steer = -steer
         steer = max(-1.0, min(1.0, steer))
 
-        # grip probe: one full-lock tick on a straight, towards the line
+        # grip probe: one full-lock tick. The clipped turn gives the surface grip exactly.
+        # A surface we have not measured yet is probed as soon as we are on it (corner or not,
+        # turning the way we already turn); a measured one is re-checked now and then on straights.
         probe = False
-        if (abs(self.kap[i]) < 0.003 and v > 15 and surf_now in (0, 1)
-                and (not self.mu_measured[surf_now] or t - self.last_probe > PROBE_EVERY)
-                and abs(e) < 2.0 and t > 20 and abs(v - v_next) < 3):
-            steer = 1.0 if e < 0 else -1.0
-            probe = True
-            self.last_probe = t
+        if surf_now in (0, 1) and v > 12 and abs(e) < 3 and t > 20 and v - v_next < 3:
+            first = (not self.mu_measured[surf_now] and t - self.last_probe > 4
+                     and (PROBE_CORNER or abs(self.kap[i]) < 0.003) and abs(vlong * yaw_des) < 0.5 * muG)
+            again = t - self.last_probe > PROBE_EVERY and abs(self.kap[i]) < 0.003 and abs(e) < 2
+            if first or again:
+                if abs(yaw_des) > 0.02:
+                    steer = 1.0 if (yaw_des > 0) == (vlong > 0) else -1.0
+                else:
+                    steer = 1.0 if e < 0 else -1.0
+                probe = True
+                self.last_probe = t
 
         # ---- speed: follow the profile ----
         power = 1 - k["DAMAGE_POWER_LOSS"] * car["damage"]
         vv = max(abs(vlong), 1.0)
         revs = 1.0 if vlong < k["REV_LIMIT_SPEED"] else 0.0
         engine = min(k["ENGINE_ACCEL"], k["ENGINE_POWER"] / vv) * revs * power
-        # sideways demand = speed x the yaw we will actually get (weak below YAW_FULL_SPEED)
-        lat = abs(vlong) * min(abs(yaw_des), k["YAW_MAX"] * turn_scale) if not probe else 0.0
+        # sideways demand of the turn we will actually get (a probe turns at the grip limit)
+        if probe:
+            dh = math.copysign(yaw_max, steer * sgn) * sgn * dt
+        lat = abs(v * math.sin(slip - dh)) / dt
         avail = math.sqrt(max(0.0, muG * muG - lat * lat))
         drag = k["DRAG"] * v * v + ROLL[min(surf_now, 3)] * v
 
@@ -315,7 +358,17 @@ class Bot:
                 boost = 1
                 extra = min(k["BOOST_ACCEL"], k["BOOST_POWER"] / vv) * revs * power
 
-        if a_req >= 0:
+        # look ahead: the deceleration needed to be at the profile speed at points ahead.
+        # If it gets close to what the tyres can give right now, start braking already
+        # (the profile assumed full braking; steering corrections and gravel can take some of it).
+        brake_cap = min(k["BRAKE_ACCEL"], avail)
+        need_ahead = 0.0
+        if v > 5:
+            for d in (2 * v * dt, 4 * v * dt, 8 * v * dt, 15.0, 30.0, 50.0):
+                vp = self.prof_v(s + d)
+                if v > vp:
+                    need_ahead = max(need_ahead, (v * v - vp * vp) / (2 * d) - drag)
+        if a_req >= 0 and need_ahead < LOOK_BRAKE * brake_cap:
             want = min(a_req + drag, avail)
             if engine + extra > 1e-6:
                 throttle = (want - extra) / engine if engine > 1e-6 else 1.0
@@ -323,11 +376,11 @@ class Bot:
             else:
                 throttle = 1.0
         else:
-            need = -a_req - drag
+            need = max(-a_req - drag, need_ahead if need_ahead >= LOOK_BRAKE * brake_cap else 0.0)
             if need <= 0:
                 throttle = max(0.0, min(1.0, (a_req + drag) / engine)) if engine > 1e-6 else 0.0
             else:
-                throttle = -max(0.0, min(1.0, min(need, avail) / k["BRAKE_ACCEL"]))
+                throttle = -max(0.0, min(1.0, min(need, brake_cap) / k["BRAKE_ACCEL"]))
             boost = 0
 
         # stuck / facing the wrong way: reverse out
@@ -347,13 +400,15 @@ class Bot:
 
 
 def main():
-    init = None
+    import gc
     bot = None
     for line in sys.stdin:
         msg = json.loads(line)
         typ = msg.get("type")
         if typ == "init":
             bot = Bot(msg)
+            gc.collect()
+            gc.disable()   # no collector pauses during the race (nothing here makes cycles)
             continue
         if typ != "tick" or bot is None:
             continue
